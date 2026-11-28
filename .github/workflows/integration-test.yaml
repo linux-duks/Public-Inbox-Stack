@@ -36,8 +36,8 @@ jobs:
       # full scale (400+ lists across the three scenarios).
       - name: Run integration tests
         env:
-          SCENARIO: ${{ github.event_name == 'pull_request' && 'smoke' || inputs.scenario || 'full' }}
-        run: make -C tests/integration "integration-test${SCENARIO:+-$SCENARIO}"
+          SCENARIO: ${{ github.event_name == 'pull_request' && 'smoke' || inputs.scenario || '' }}
+        run: CONTAINER=docker make -C tests/integration "integration-test${SCENARIO:+-$SCENARIO}"
 
       - name: Upload diagnostics
         if: failure()
@@ -50,4 +50,4 @@ jobs:
 
       - name: Cleanup
         if: always()
-        run: make -C tests/integration integration-test-clean
+        run: CONTAINER=docker make -C tests/integration integration-test-clean
