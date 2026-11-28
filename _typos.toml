@@ -1,0 +1,12 @@
+# typos-cli configuration (https://github.com/crate-ci/typos).
+# Run with `make spell-check`; the same command runs in CI.
+[files]
+# The git submodules are third-party checkouts: they have their own spelling
+# conventions and must not fail this repository's pipeline.
+extend-exclude = [
+    "public-inbox",
+    "grokmirror",
+    # Local runtime state of the stack and of the integration tests.
+    "logs",
+    "tests/integration/.state",
+]
