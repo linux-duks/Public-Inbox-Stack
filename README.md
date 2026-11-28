@@ -486,9 +486,10 @@ Both forges run the same commands:
 | `.gitlab-ci.yml` | `python-lint`, `python-tests`, `helm-lint`, `spell-check`, then the integration tests (smoke on MRs, full on the default branch) |
 
 The GitLab jobs run on the shared self-hosted runners. The end-to-end job
-needs the docker socket (`/var/run/docker.sock`) mounted into the job, because
-the compose files bind-mount the seed scripts, configs and `.state/` from the
-checkout.
+needs the docker socket (`/var/run/docker.sock`) mounted into the job: the
+suite builds and runs the real images, and never mounts anything from the
+checkout (fixtures are baked into the test image, state lives in compose named
+volumes), so no host path has to match the job container.
 
 ## TODO
 

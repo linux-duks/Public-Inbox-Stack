@@ -33,22 +33,22 @@ export INDEX_LEVEL ITEST_TIMEOUT ITEST_OVERLAP_TIMEOUT
 	integration-check integration-test-clean
 
 integration-test: ## Run baseline + incremental + concurrency scenarios
-	COMPOSE="$(COMPOSE)" ./run.sh full
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh full
 
 integration-test-smoke: ## Same three scenarios with small list counts
-	COMPOSE="$(COMPOSE)" ./run.sh smoke
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh smoke
 
 integration-test-baseline: ## Baseline: mirror + index N lists and serve them
-	COMPOSE="$(COMPOSE)" ./run.sh baseline
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh baseline
 
 integration-test-incremental: ## New lists/messages picked up by a second cycle
-	COMPOSE="$(COMPOSE)" ./run.sh incremental
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh incremental
 
 integration-test-concurrency: ## grok-pull overlapping an index/extindex run
-	COMPOSE="$(COMPOSE)" ./run.sh concurrency
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh concurrency
 
 integration-check: ## Re-run the assertions against a running (KEEP=1) stack
-	COMPOSE="$(COMPOSE)" ./run.sh check
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh check
 
 integration-test-clean: ## Remove the integration-test containers and state
-	COMPOSE="$(COMPOSE)" ./run.sh clean
+	COMPOSE="$(COMPOSE)" CONTAINER="$(CONTAINER)" ./run.sh clean

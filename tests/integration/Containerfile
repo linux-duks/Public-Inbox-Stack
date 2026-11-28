@@ -1,0 +1,29 @@
+# Test image: the production controller image plus the fixtures the suite feeds
+# to the containers (upstream seed scripts, configs.yaml, checks.py, static CSS).
+#
+# The fixtures are baked in instead of being bind-mounted from the checkout.
+# A CI job often runs in a container whose working directory does not exist on
+# the docker host (the GitLab docker executor keeps /builds inside the job
+# container), so a bind mount of ./seed silently becomes an empty directory and
+# the upstream dies with:
+#
+#   bash: /seed/entrypoint.sh: No such file or directory   (exit 127)
+#
+# tests/integration/run.sh builds this in two steps: the repository
+# Containerfile first (as $BASE_IMAGE), then this file on top of it.
+ARG BASE_IMAGE=pistack-integration:base
+FROM ${BASE_IMAGE}
+
+# Match the user the compose file runs as, so the named volumes get a writable
+# root when they are first mounted (no init container needed).
+ARG USER_ID=1000
+ARG GROUP_ID=1000
+
+COPY tests/integration/seed/ /seed/
+COPY tests/integration/configs.yaml /configs.yaml
+COPY tests/integration/checks.py /checks/checks.py
+COPY public-inbox/contrib/css/ /static/css/
+
+RUN chmod 0755 /seed/entrypoint.sh \
+	&& mkdir -p /data /configs \
+	&& chown -R "${USER_ID}:${GROUP_ID}" /data /configs

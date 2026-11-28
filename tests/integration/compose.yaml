@@ -2,13 +2,19 @@
 # the real controller that mirrors and indexes it.
 #
 # Works with `docker compose` (v2) and `podman-compose`. Drive it with ./run.sh
-# (or `make integration-test`); run.sh creates the bind-mount directories and
-# adds compose.podman.yaml when the runtime is podman.
+# (or `make integration-test`), which builds the images and adds
+# compose.podman.yaml when the runtime is podman.
 #
-# Containers run as the invoking user (${UID}:${GID}) and the bind mounts carry
-# the `z` SELinux label, matching the project's root compose.yaml.
+# Nothing is bind-mounted from the checkout: the seed scripts, configs.yaml and
+# checks.py are baked into the test image (see Containerfile) and all state
+# lives in named volumes. Bind mounts would break on CI runners whose docker
+# daemon cannot see the job's working directory (they silently mount empty
+# directories).
 #
-#   ./run.sh                     full run (LIST_COUNT, default 360)
+# Containers still run as the invoking user (${UID}:${GID}), matching the
+# project's root compose.yaml.
+#
+#   ./run.sh                     full run (360 lists per profile)
 #   LIST_COUNT=20 ./run.sh       smaller/faster run
 #   KEEP=1 ./run.sh              leave everything up for inspection
 #
@@ -16,12 +22,18 @@
 
 name: pistack-integration
 
+x-build: &build
+  context: ../..
+  dockerfile: tests/integration/Containerfile
+  args:
+    BASE_IMAGE: ${ITEST_BASE_IMAGE:-pistack-integration:base}
+    USER_ID: "${UID:-1000}"
+    GROUP_ID: "${GID:-1000}"
+
 services:
   upstream:
     image: ${ITEST_IMAGE:-pistack-integration:local}
-    build:
-      context: ../..
-      dockerfile: Containerfile
+    build: *build
     user: "${UID:-1000}:${GID:-1000}"
     environment:
       HOME: /tmp
@@ -31,8 +43,7 @@ services:
       MESSAGES_PER_LIST: "${MESSAGES_PER_LIST:-3}"
       LISTEN_PORT: "8080"
     volumes:
-      - ./seed:/seed:ro,z
-      - ${ITEST_STATE:-./.state}/upstream:/data:z
+      - upstream-data:/data
     command: ["bash", "/seed/entrypoint.sh"]
     healthcheck:
       # The manifest only answers once netd is up (seeding happens before).
@@ -44,9 +55,7 @@ services:
 
   public-inbox-stack:
     image: ${ITEST_IMAGE:-pistack-integration:local}
-    build:
-      context: ../..
-      dockerfile: Containerfile
+    build: *build
     user: "${UID:-1000}:${GID:-1000}"
     depends_on:
       upstream:
@@ -58,16 +67,29 @@ services:
       PI_CONFIG: /configs/pi-configs/config
       GROKMIRROR_CONF_DIR: /configs/grokmirror
       CONFIG_PATH: /configs.yaml
-      # Leaf overrides for configs.yaml (e.g. INDEXING_LEVEL) live here.
-      ENV_PATH: /env/integration.env
+      # Leaf overrides for configs.yaml (INDEXING_LEVEL, MIRRORING_0_INTERVAL)
+      # are written here by the command below, from the two values run.sh sets
+      # per scenario. A dotenv file is used because that is what the controller
+      # reads (ENV_PATH).
+      ENV_PATH: /tmp/integration.env
+      INDEX_LEVEL: "${INDEX_LEVEL:-basic}"
+      MIRRORING_0_INTERVAL: "${MIRRORING_0_INTERVAL:-3600}"
       TINYSUPERVISOR_HTTP_PORT: "8081"
       TINYSUPERVISOR_VERBOSITY: info
       EXTINDEX_DESCRIPTION: Integration test
     volumes:
-      - ./configs.yaml:/configs.yaml:ro,z
-      - ${ITEST_STATE:-./.state}/env:/env:ro,z
-      - ${ITEST_STATE:-./.state}/configs:/configs:z
-      - ${ITEST_STATE:-./.state}/data:/data:z
-      - ../../public-inbox/contrib/css:/static/css:ro,z
-      - ./checks.py:/checks/checks.py:ro,z
-    command: ["/pistack-controller/.venv/bin/pistack-controller", "serve"]
+      - stack-data:/data
+      - stack-configs:/configs
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        printf 'INDEXING_LEVEL=%s\nMIRRORING_0_INTERVAL=%s\n' \
+          "$$INDEX_LEVEL" "$$MIRRORING_0_INTERVAL" >"$$ENV_PATH"
+        exec /pistack-controller/.venv/bin/pistack-controller serve
+
+volumes:
+  upstream-data:
+  stack-data:
+  stack-configs:

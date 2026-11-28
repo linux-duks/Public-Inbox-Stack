@@ -5,12 +5,9 @@
 # work with podman and docker.
 #
 # Why it is needed: rootless podman maps container uids to subordinate host
-# uids, so a process running as `${UID}` inside the container is NOT the host
-# user that owns the bind-mounted `.state/` directories. Writing to /data then
-# fails with EACCES and the upstream container exits during seeding (the
-# visible symptom is an endless "still waiting for upstream manifest").
-# `userns_mode: keep-id` maps the invoking user to the same uid inside the
-# container, which makes the bind mounts writable.
+# uids. `userns_mode: keep-id` maps the invoking user to the same uid inside
+# the container, so the container user stays identical to the one that owns the
+# compose named volumes and /data and /configs remain writable.
 #
 # Docker Compose rejects `userns_mode: keep-id` ("must be host"), which is why
 # it lives in this separate file instead of compose.yaml.

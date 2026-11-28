@@ -1,0 +1,54 @@
+# pistack-controller configuration used by tests/integration.
+#
+# Mirrors a throwaway upstream (tests/integration/seed) with `indexing: true`,
+# which is the configuration the production lore.kernel.org mirror needs: the
+# pull alone only clones the repos, indexing is what makes the inboxes
+# addressable over HTTP.
+#
+# MIRRORING_0_UPSTREAM_HOST can be overridden from the env file mounted at
+# ENV_PATH (see run.sh), e.g. to test a second upstream.
+paths:
+  root: /data
+  mirror: /data/mirror
+  imap: /data/imap
+  lei: /data/lei
+  extindex: /data/all
+
+hosting:
+  enabled: true
+  http: true
+  nntp: false
+  imap: false
+  serve_host: lore.integration.test
+  http_port: 8080
+  https_port: 8443
+  nntp_port: 8119
+  imap_port: 8143
+
+indexing:
+  # Overridden with INDEXING_LEVEL from the mounted env file (run.sh).
+  level: basic
+
+mirroring:
+  - id: upstream
+    upstream_host: http://upstream:8080
+    # Larger than the test: we want exactly one pull -> one index -> one
+    # extindex round, then a stable state to assert on.
+    interval: 3600
+    indexing: true
+    extindex: true
+
+imap:
+  enabled: false
+  spamcheck_enabled: false
+  inboxes: []
+
+lei:
+  enabled: false
+  check_interval: 360
+  output_config: lei-output.pi.config
+  default_settings:
+    host: http://upstream:8080/all
+    threads: true
+    obfuscate: true
+  maildirs: {}

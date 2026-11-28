@@ -15,18 +15,20 @@ export LIST_COUNT MESSAGES_PER_LIST SEED_ROOT
 mkdir -p "$SEED_ROOT"
 
 # Fail with an actionable message instead of a stray EACCES deep inside perl:
-# the bind-mounted state dir must be writable by the uid this container runs
-# as.  Rootless podman maps that uid to a subordinate host uid unless
-# userns_mode: keep-id is set (run.sh adds compose.podman.yaml for podman).
+# the compose volume mounted at $SEED_ROOT must be writable by the uid this
+# container runs as. Its ownership comes from the test image (built with
+# USER_ID/GROUP_ID), so a mismatch means the image was built for another uid or
+# the container user was overridden. Rootless podman also maps that uid to a
+# subordinate host uid unless userns_mode: keep-id is set (run.sh adds
+# compose.podman.yaml for podman).
 if ! { : >"$SEED_ROOT/.write-test"; } 2>/dev/null; then
 	cat >&2 <<-EOM
 		ERROR: ${SEED_ROOT} is not writable as uid $(id -u):$(id -g).
-		       The integration test bind-mounts the host state dir into the
-		       container, so the container uid must match the owner of
-		       tests/integration/.state (run.sh creates it).
-		       With rootless podman this needs userns_mode: keep-id -- run
-		       ./run.sh (it adds compose.podman.yaml automatically) instead
-		       of calling podman-compose up directly.
+		       The integration test uses a compose named volume there, owned by
+		       the uid baked into the test image. Rebuild it for this user with
+		       ./run.sh (it passes USER_ID/GROUP_ID and adds compose.podman.yaml
+		       automatically for podman) instead of calling the compose command
+		       directly.
 	EOM
 	exit 1
 fi

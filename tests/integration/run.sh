@@ -30,7 +30,10 @@
 #   COMPOSE="podman-compose" ./run.sh   # force a specific compose command
 #
 # Works with `docker compose` (v2) and `podman-compose`; the podman-specific
-# overrides are added automatically (see compose.podman.yaml).
+# overrides are added automatically (see compose.podman.yaml). Nothing is
+# bind-mounted from the checkout: the fixtures live in the test image and all
+# state in compose named volumes, so the same commands work on a laptop and on
+# a CI runner whose docker daemon cannot see the job's working directory.
 #
 # The heavy lifting (waiting + assertions) lives in checks.py, which runs
 # inside the controller container so it sees the same files and endpoints the
@@ -96,11 +99,17 @@ STATUS_INTERVAL=${STATUS_INTERVAL:-30}
 # Image is built once per run.sh invocation, not once per scenario.
 IMAGE_BUILT=0
 
+# Repository root (this script lives in tests/integration).
+REPO_ROOT=$(cd ../.. && pwd)
+# The controller image, built from the repository Containerfile; the test image
+# only adds the fixtures on top of it.
+ITEST_BASE_IMAGE=${ITEST_BASE_IMAGE:-pistack-integration:base}
+
 GID=${GID:-$(id -g)}
 export MESSAGES_PER_LIST INDEX_LEVEL ITEST_TIMEOUT ITEST_OVERLAP_TIMEOUT
 export ITEST_HTTP_RETRY_TIMEOUT
 
-export STATE_DIR ITEST_IMAGE POLL_INTERVAL STATUS_INTERVAL
+export STATE_DIR ITEST_IMAGE ITEST_BASE_IMAGE POLL_INTERVAL STATUS_INTERVAL
 export UID GID
 
 log() { printf '==> %s\n' "$*"; }
@@ -121,10 +130,15 @@ if [[ -z ${COMPOSE:-} ]]; then
 fi
 read -r -a COMPOSE_CMD <<<"$COMPOSE"
 
+# Container engine used for the base image build (compose builds the test image
+# on top of it). containers.mk passes this in from make; fall back to docker.
+CONTAINER=${CONTAINER:-docker}
+read -r -a CONTAINER_CMD <<<"$CONTAINER"
+
 # Compose files: the base file plus the podman-only overrides. Rootless podman
-# needs `userns_mode: keep-id` so the in-container user can write the
-# bind-mounted state dirs; Docker and rootful podman reject that key, hence the
-# separate file.
+# maps container uids to subordinate host uids, so `userns_mode: keep-id` keeps
+# the container user identical to the invoking user and the named volumes
+# writable. Docker and rootful podman reject that key, hence the separate file.
 podman_is_rootful() {
 	# `--userns=keep-id` is rootless-only, and podman cannot change mode per
 	# invocation: a rootful podman is one started by root, i.e. this test
@@ -156,14 +170,15 @@ fi
 
 # -- state ----------------------------------------------------------------
 
+# State lives in compose-managed named volumes (upstream-data, stack-data,
+# stack-configs); the per-scenario dotenv overrides are written by the
+# controller's command from the environment run.sh exports here. Only
+# diagnostics stay on the host ($STATE_DIR/failure.log).
 prepare_state() { # prepare_state <pull-interval-seconds>
-	log "Preparing $STATE_DIR"
-	rm -rf "$STATE_DIR"
-	mkdir -p "$STATE_DIR/upstream" "$STATE_DIR/data" "$STATE_DIR/configs" "$STATE_DIR/env"
-	{
-		printf 'INDEXING_LEVEL=%s\n' "$INDEX_LEVEL"
-		printf 'MIRRORING_0_INTERVAL=%s\n' "$1"
-	} >"$STATE_DIR/env/integration.env"
+	log "Resetting stack state (fresh named volumes)"
+	compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+	mkdir -p "$STATE_DIR"
+	export MIRRORING_0_INTERVAL=$1
 }
 
 # One line per container of the service, e.g. "pistack-integration_upstream_1 Up 3 seconds".
@@ -181,13 +196,12 @@ service_dead() { # service_dead <service>
 }
 
 # Seeding takes a while (a few hundred inboxes are created on disk), and its
-# progress only shows up in the container logs. The state dir is a host bind
-# mount, so count the generated inboxes directly to keep the wait informative.
+# progress only shows up in the container logs. The inboxes live in a named
+# volume, so count them through the container to keep the wait informative.
 seed_progress() {
 	local total=${SCALE_LISTS:-0} done_count
-	[[ -d $STATE_DIR/upstream ]] || return 0
-	done_count=$(find "$STATE_DIR/upstream" -maxdepth 1 -type d -name 'list_*' \
-		2>/dev/null | wc -l | tr -d ' ')
+	done_count=$(compose exec -T upstream sh -c \
+		'ls -d /data/list_* 2>/dev/null | wc -l' 2>/dev/null | tr -d ' \r') || true
 	printf ' · %s/%s lists generated' "${done_count:-0}" "$total"
 }
 
@@ -245,7 +259,18 @@ ensure_image() {
 	if [[ $SKIP_BUILD == 1 ]]; then
 		log "Skipping image build (SKIP_BUILD=1)"
 	else
-		log "Building $ITEST_IMAGE"
+		for fixture in tests/integration/Containerfile tests/integration/configs.yaml \
+			tests/integration/checks.py tests/integration/seed/entrypoint.sh; do
+			[[ -e $REPO_ROOT/$fixture ]] ||
+				die "missing fixture '$fixture' (is it committed? check .gitignore)"
+		done
+		# Two steps: the production image, then the fixtures on top of it.
+		# Building with the engine directly (instead of `compose build` for
+		# both) keeps the test image dependent on a tag we control.
+		log "Building $ITEST_BASE_IMAGE (controller image)"
+		"${CONTAINER_CMD[@]}" build -f "$REPO_ROOT/Containerfile" \
+			-t "$ITEST_BASE_IMAGE" "$REPO_ROOT"
+		log "Building $ITEST_IMAGE (test fixtures)"
 		compose build
 	fi
 	IMAGE_BUILT=1
@@ -356,6 +381,7 @@ run_scenarios() { # run_scenarios <profile> <scenario...>
 
 collect_diagnostics() {
 	local out="$STATE_DIR/failure.log"
+	mkdir -p "$STATE_DIR"
 	log "Collecting diagnostics into $out"
 	{
 		echo "=== compose command: $COMPOSE ${COMPOSE_FILES[*]}"
@@ -403,7 +429,7 @@ cleanup() {
 		log "  stop:              (cd tests/integration && make integration-test-clean)"
 	else
 		log "Tearing down"
-		compose down --remove-orphans >/dev/null 2>&1 || true
+		compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 	fi
 	exit $rc
 }
@@ -426,7 +452,7 @@ check_only() {
 # Remove the stack and its state (containers are not deleted on KEEP=1 runs).
 clean_all() {
 	log "Removing the integration-test stack and $STATE_DIR"
-	compose down --remove-orphans >/dev/null 2>&1 || true
+	compose down --volumes --remove-orphans >/dev/null 2>&1 || true
 	rm -rf "$STATE_DIR"
 }
 

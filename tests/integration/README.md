@@ -5,16 +5,32 @@ pipeline with the real controller image, in three scenarios.
 
 ## How every scenario is built
 
-1. **Upstream** (`seed/`) generates public-inbox v2 inboxes, each with a few
+1. **Images.** `run.sh` builds the repository `Containerfile` first
+   (`pistack-integration:base`), then `tests/integration/Containerfile` on top
+   of it. The second step bakes in everything the containers need: the seed
+   scripts (`/seed`), `configs.yaml` (`/configs.yaml`), `checks.py`
+   (`/checks/checks.py`) and the public-inbox static CSS.
+
+   Nothing is bind-mounted from the checkout, and all runtime state lives in
+   compose named volumes (`upstream-data`, `stack-data`, `stack-configs`).
+   That is deliberate: a CI job usually runs in a container whose working
+   directory does not exist on the docker host (the GitLab docker executor
+   keeps `/builds` inside the job container), so a bind mount of `./seed`
+   silently becomes an empty directory and the upstream dies with
+   `bash: /seed/entrypoint.sh: No such file or directory` (exit 127).
+
+2. **Upstream** (`seed/`) generates public-inbox v2 inboxes, each with a few
    synthetic messages and a `refs/meta/origins` blob, then serves them with
    `public-inbox-netd` — so `grok-pull` mirrors it exactly like
    `lore.kernel.org`, through `/manifest.js.gz` and
    `/<inbox>/git/<epoch>.git`.
-2. **Controller** (`compose.yaml`) runs the repository's real image with
+3. **Controller** (`compose.yaml`) runs the repository's real image with
    `mirroring: [{id: upstream, indexing: true, extindex: true}]`, so it pulls
    every inbox, initializes/indexes it, refreshes the extindex and serves the
-   result over HTTP.
-3. **Assertions** (`checks.py`, running inside the controller container) verify
+   result over HTTP. The per-scenario leaf overrides (`INDEXING_LEVEL`,
+   `MIRRORING_0_INTERVAL`) reach it as a dotenv file that its command writes
+   from the environment `run.sh` exports.
+4. **Assertions** (`checks.py`, running inside the controller container) verify
    the result layer by layer:
 
    | Layer | Check |
@@ -53,7 +69,7 @@ make integration-test-incremental
 make integration-test-concurrency
 
 make integration-check             # re-run assertions on a KEEP=1 stack
-make integration-test-clean        # remove containers and .state/
+make integration-test-clean        # remove containers, volumes and .state/
 ```
 
 Scale knobs (all overridable):
@@ -91,23 +107,29 @@ CHECK_BASELINE_COUNT=40 CHECK_LIST_COUNT=50 CHECK_NEW_EMAILS=2 \
 ## Requirements
 
 `docker compose` (v2) **or** `podman-compose`; `run.sh` (driven by `make`)
-detects which one is available. No host ports are published; everything is
-driven through `compose exec`.
+detects which one is available. No host ports are published and no host paths
+are mounted; everything is driven through `compose exec` and compose named
+volumes.
 
 podman-specific configuration lives in `compose.podman.yaml` and is added
 automatically when the compose command is podman-compose. It sets
-`userns_mode: keep-id`, which rootless podman needs so the container user can
-write the bind-mounted `.state/` directories (Docker rejects that key, hence
-the separate file).
+`userns_mode: keep-id`, which rootless podman needs so the container user keeps
+ownership of the named volumes (Docker rejects that key, hence the separate
+file).
 
-`run.sh` keeps its working data under `.state/` (gitignored):
+State lives in the compose project's named volumes, which `run.sh` removes
+before every scenario (`compose down --volumes`) so each run starts clean:
 
 ```text
-.state/upstream/   generated inboxes served by the fake upstream
-.state/data/       the controller's /data (mirror, extindex, ...)
-.state/configs/    the controller's /configs (rendered configs)
-.state/env/        per-scenario env (INDEXING_LEVEL, MIRRORING_0_INTERVAL)
-.state/failure.log diagnostics collected when a run fails
+<project>_upstream-data    generated inboxes served by the fake upstream
+<project>_stack-data       the controller's /data (mirror, extindex, ...)
+<project>_stack-configs    the controller's /configs (rendered configs)
+```
+
+The only file on the host is diagnostics (gitignored `.state/`):
+
+```text
+.state/failure.log   collected when a run fails (uploaded by CI)
 ```
 
 ## Troubleshooting
@@ -124,14 +146,15 @@ If the container is not `Up`, `run.sh` stops waiting immediately, prints its
 state and dumps `compose logs` (plus `/state`, the rendered config, the mirror
 count and per-task supervisor logs) to `.state/failure.log`. Common causes:
 
-- `ERROR: /data is not writable as uid …` — the container uid does not own the
-  state directory. With rootless podman this means the podman overrides were
-  not applied: run `./run.sh` (or `make integration-test`) rather than
+- `bash: /seed/entrypoint.sh: No such file or directory` (exit 127) means the
+  container is *not* running the test image (which has the seed scripts baked
+  in). Rebuild with `./run.sh` instead of `SKIP_BUILD=1`, or clear a stale
+  `ITEST_IMAGE` override.
+- `Permission denied` writing `/data` — the container uid does not own the
+  volume. With rootless podman this means the podman overrides were not
+  applied: run `./run.sh` (or `make integration-test`) rather than
   `podman-compose up` directly, since run.sh adds `compose.podman.yaml`
   (`userns_mode: keep-id`, skipped automatically for rootful podman).
-- `Permission denied` while reading `/seed/entrypoint.sh` — SELinux is
-  enforcing and the bind mount is not labelled; the compose files already use
-  the `z` label, so this only happens with a hand-written override.
 
 **`unrecognized arguments: -a`** comes from an old `podman-compose` when `ps`
 is called with `-a`. `run.sh` handles this (podman-compose always lists exited
@@ -147,10 +170,10 @@ too long relative to the index pass, or the index ran out of work. Lower
 `CONC_INTERVAL` or raise `CONC_LIST_COUNT` so an index pass outlasts one pull
 interval; `ITEST_OVERLAP_TIMEOUT` bounds the wait.
 
-**Where do the progress numbers come from?** The state directories are host
-bind mounts, so `run.sh` counts `.state/upstream/list_*` while waiting.
-Following the container logs directly works too:
-`podman-compose logs -f upstream`.
+**Where do the progress numbers come from?** `run.sh` counts `/data/list_*`
+inside the upstream container while waiting (`compose exec`), so it works the
+same on a laptop and on a CI runner. Following the container logs directly
+works too: `podman-compose logs -f upstream`.
 
 ## Scale and runtime
 
@@ -172,9 +195,14 @@ Both forges run the same profiles:
 Both upload `.state/failure.log` (the collected diagnostics) when a run fails.
 
 The GitLab job drives the runner's docker daemon through
-`/var/run/docker.sock` instead of a `docker:dind` service: the compose files
-bind-mount `seed/`, `configs.yaml`, `checks.py` and `.state/` from the
-checkout, so the daemon must see the same filesystem paths as the job. That is
-why the job sets a per-pipeline `COMPOSE_PROJECT_NAME` (concurrent pipelines
-share the daemon) and why the jobs are serialized with `resource_group` (they
-build the same image tag).
+`/var/run/docker.sock`, the way the MailingListsHeritage jobs do. Because the
+suite mounts nothing from the checkout (fixtures are baked into the test image,
+state lives in named volumes), no host path has to match the job container —
+only the socket. Two things follow from sharing one daemon between jobs and
+pipelines:
+
+- the job sets a per-pipeline `COMPOSE_PROJECT_NAME`, so concurrent runs never
+  delete each other's containers or volumes (which are namespaced by the
+  project name);
+- the jobs are serialized with `resource_group`, because they build the same
+  image tags (`pistack-integration:base`, `pistack-integration:ci`).

@@ -9,16 +9,16 @@
 # Runner requirement: the docker socket must be mounted into the job
 # (/var/run/docker.sock), and the job must be able to use it, i.e. run as root
 # or as a member of the host's docker group. The test drives the RUNNER's
-# daemon the same way a developer machine does, and deliberately does not use a
-# docker:dind service: the compose files bind-mount the seed scripts, the
-# configs and .state/ from the checkout, so the daemon has to see the same
-# paths as the job container.
+# daemon the same way a developer machine does, the way the MailingListsHeritage
+# e2e job does. It mounts nothing from the checkout (fixtures are baked into the
+# test image, state lives in compose named volumes), so it does not care that
+# the runner's build directory is invisible to the daemon.
 #
 # Two consequences of sharing one daemon between jobs and pipelines:
 #   * the compose project name is unique per pipeline+job, so concurrent runs
 #     never delete each other's containers, networks or volumes;
-#   * the jobs are serialized with resource_group, because the compose files
-#     also build the same image tag.
+#   * the jobs are serialized with resource_group, because they also build the
+#     same image tags (pistack-integration:base, pistack-integration:ci).
 
 integration-test:
   stage: e2e
