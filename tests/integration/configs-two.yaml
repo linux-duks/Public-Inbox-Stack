@@ -1,0 +1,60 @@
+# Two-upstream variant of tests/integration/configs.yaml.
+#
+# Used by the `restart` scenario: run.sh copies this file over
+# /configs/configs.yaml and restarts the controller, which is the production
+# equivalent of editing configs.yaml and restarting the stack.
+#
+# The ONLY difference from configs.yaml is the second entry under
+# `mirroring:`; everything else must stay identical or the restart would
+# exercise an unrelated configuration change.
+
+paths:
+  root: /data
+  mirror: /data/mirror
+  imap: /data/imap
+  lei: /data/lei
+  extindex: /data/all
+
+hosting:
+  enabled: true
+  http: true
+  nntp: false
+  imap: false
+  serve_host: lore.integration.test
+  http_port: 8080
+  https_port: 8443
+  nntp_port: 8119
+  imap_port: 8143
+
+indexing:
+  level: basic
+
+mirroring:
+  - id: upstream
+    upstream_host: http://upstream:8080
+    interval: 3600
+    indexing: true
+    extindex: true
+  # Second upstream public-inbox. Its inboxes use the `other_` prefix: the
+  # rendered public-inbox config is shared by every source, so two sources
+  # advertising the same inbox name would collide.
+  - id: upstream2
+    upstream_host: http://upstream2:8080
+    interval: 3600
+    indexing: true
+    extindex: true
+
+imap:
+  enabled: false
+  spamcheck_enabled: false
+  inboxes: []
+
+lei:
+  enabled: false
+  check_interval: 360
+  output_config: lei-output.pi.config
+  default_settings:
+    host: http://upstream:8080/all
+    threads: true
+    obfuscate: true
+  maildirs: {}

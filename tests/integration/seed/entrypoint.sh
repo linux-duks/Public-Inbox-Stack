@@ -7,10 +7,11 @@
 set -euo pipefail
 
 LIST_COUNT=${LIST_COUNT:-360}
+LIST_PREFIX=${LIST_PREFIX:-list_}
 MESSAGES_PER_LIST=${MESSAGES_PER_LIST:-3}
 SEED_ROOT=${SEED_ROOT:-/data}
 LISTEN_PORT=${LISTEN_PORT:-8080}
-export LIST_COUNT MESSAGES_PER_LIST SEED_ROOT
+export LIST_COUNT LIST_PREFIX MESSAGES_PER_LIST SEED_ROOT
 
 mkdir -p "$SEED_ROOT"
 
@@ -35,7 +36,7 @@ fi
 rm -f "$SEED_ROOT/.write-test"
 
 if [[ ! -f "$SEED_ROOT/.seeded" ]]; then
-	echo "==> Seeding ${LIST_COUNT} inboxes in ${SEED_ROOT}"
+	echo "==> Seeding ${LIST_COUNT} inboxes (prefix '${LIST_PREFIX}') in ${SEED_ROOT}"
 	perl /seed/generate_lists.pl
 	touch "$SEED_ROOT/.seeded"
 else

@@ -1,7 +1,7 @@
 # Integration tests
 
 End-to-end tests that exercise the whole mirroring → indexing → serving
-pipeline with the real controller image, in three scenarios.
+pipeline with the real controller image, in four scenarios.
 
 ## How every scenario is built
 
@@ -30,6 +30,11 @@ pipeline with the real controller image, in three scenarios.
    result over HTTP. The per-scenario leaf overrides (`INDEXING_LEVEL`,
    `MIRRORING_0_INTERVAL`) reach it as a dotenv file that its command writes
    from the environment `run.sh` exports.
+
+   Its `configs.yaml` lives in the `stack-configs` volume (the command seeds it
+   from the baked-in `/configs.yaml` on first start *only*), so a scenario can
+   replace it and restart the controller — the production equivalent of editing
+   the host's `configs.yaml` and restarting.
 4. **Assertions** (`checks.py`, running inside the controller container) verify
    the result layer by layer:
 
@@ -49,6 +54,7 @@ pipeline with the real controller image, in three scenarios.
 | `baseline` | N lists are mirrored, indexed, in `PI_CONFIG` and served. Covers the "361 mirrored folders but only a few show up" bug (a served daemon that never reloads, indexing that stops part-way). |
 | `incremental` | After the first cycle, the upstream gains **new lists** and **new messages in existing lists**. A second grok-pull + index + extindex must pick both up (`run_count >= 2`), the new lists must be served, each existing list must serve its `list_i new 0` marker, and every mirrored ref must still equal the upstream's (`--consistency`). |
 | `concurrency` | With a 3s pull interval, grok-pull runs while an index or extindex pass is still running (`--overlap-detect` waits for that window). The stack must not go `fatal`, must converge, and the mirror must stay ref-consistent with the upstream. This is where a pull holding a repository lock meets the indexer. |
+| `restart` | Phase 1 mirrors the first upstream; phase 2 **restarts the controller with no upstream or config change** and asserts the same lists are still served and ref-consistent (a restart must not lose data, and the fresh process must run one complete cycle); phase 3 starts a **second upstream** (`upstream2`, prefix `other_`) and installs `configs-two.yaml`; phase 4 restarts again and asserts *both* sources are mirrored, indexed, in `PI_CONFIG` and served. |
 
 The incremental scenario needs controller behaviour that the baseline does not:
 already-initialized inboxes are **re-indexed** (not skipped), so messages that
@@ -62,11 +68,12 @@ truncated history or reporting a failure.
 ```bash
 cd tests/integration
 
-make integration-test              # all three scenarios (large scale)
-make integration-test-smoke        # all three scenarios (small scale)
+make integration-test              # all four scenarios (large scale)
+make integration-test-smoke        # all four scenarios (small scale)
 make integration-test-baseline     # one scenario at a time
 make integration-test-incremental
 make integration-test-concurrency
+make integration-test-restart
 
 make integration-check             # re-run assertions on a KEEP=1 stack
 make integration-test-clean        # remove containers, volumes and .state/
@@ -79,6 +86,7 @@ Scale knobs (all overridable):
 | baseline | 360 lists | 20 | `LIST_COUNT` |
 | incremental | 40 lists, +10 lists, +2 msgs/list, 60s interval | 20, +5, +2, 60s | `INC_LIST_COUNT`, `ADD_LIST_COUNT`, `NEW_EMAILS_PER_LIST`, `INC_INTERVAL` |
 | concurrency | 150 lists, 3s interval | 60, 3s | `CONC_LIST_COUNT`, `CONC_INTERVAL`, `CONC_NEW_EMAILS` |
+| restart | 40 lists + 20 from a second upstream | 12 + 6 | `RESTART_LIST_COUNT`, `UP2_LIST_COUNT`, `UP2_PREFIX`, `RESTART_INTERVAL` |
 
 Global knobs: `INDEX_LEVEL` (default `basic`), `ITEST_TIMEOUT` (settle
 timeout), `ITEST_OVERLAP_TIMEOUT`, `MESSAGES_PER_LIST`, `KEEP=1`,
@@ -88,6 +96,7 @@ timeout), `ITEST_OVERLAP_TIMEOUT`, `MESSAGES_PER_LIST`, `KEEP=1`,
 LIST_COUNT=100 ./run.sh baseline
 INC_LIST_COUNT=20 ADD_LIST_COUNT=5 NEW_EMAILS_PER_LIST=2 ./run.sh incremental
 CONC_LIST_COUNT=30 CONC_INTERVAL=3 ./run.sh concurrency
+RESTART_LIST_COUNT=12 UP2_LIST_COUNT=6 ./run.sh restart
 KEEP=1 ./run.sh concurrency        # leave it up and poke at it
 ```
 
@@ -102,6 +111,9 @@ assertions without waiting; use the `CHECK_*` variables to match the scenario:
 ```bash
 CHECK_BASELINE_COUNT=40 CHECK_LIST_COUNT=50 CHECK_NEW_EMAILS=2 \
   CHECK_CONSISTENCY=1 make integration-check
+
+# two-upstream stack from a KEEP=1 restart run
+CHECK_LIST_COUNT=40 CHECK_LIST2_COUNT=20 CHECK_CONSISTENCY=1 make integration-check
 ```
 
 ## Requirements
@@ -170,6 +182,19 @@ too long relative to the index pass, or the index ran out of work. Lower
 `CONC_INTERVAL` or raise `CONC_LIST_COUNT` so an index pass outlasts one pull
 interval; `ITEST_OVERLAP_TIMEOUT` bounds the wait.
 
+**Restart: `supervisor is missing tasks: ['grokmirror_upstream2', ...]`.** The
+controller restarted but read a single-upstream config, so
+`/configs/configs.yaml` was not replaced (or was replaced with a config whose
+`mirroring:` list has one entry). The scenario installs
+`/configs-two.yaml`; check the phase 3 log line and the file inside the
+container (`compose exec public-inbox-stack cat /configs/configs.yaml`).
+
+**Restart: `upstream2` never becomes ready.** Its container seeds its own
+volume on first start, so the first `wait_for upstream2 manifest` takes as long
+as any seeding. `run.sh` shows `n/m lists generated` progress for it too; if the
+container is `Exited`, check that `UP2_LIST_COUNT`/`UP2_PREFIX` were exported
+(`run.sh` does this) and that the volume is empty (`./run.sh clean`).
+
 **Where do the progress numbers come from?** `run.sh` counts `/data/list_*`
 inside the upstream container while waiting (`compose exec`), so it works the
 same on a laptop and on a CI runner. Following the container logs directly
@@ -179,9 +204,13 @@ works too: `podman-compose logs -f upstream`.
 
 360 lists with `INDEX_LEVEL=basic` is the baseline default because it is close
 to the production lore.kernel.org mirror that surfaced the original bug. The
-incremental and concurrency scenarios use smaller sets so the whole `full`
-profile stays CI-friendly; the first build of the controller image (compiling
-public-inbox and its Perl dependencies) dominates the very first run.
+incremental, concurrency and restart scenarios use smaller sets so the whole
+`full` profile stays CI-friendly; the first build of the controller image
+(compiling public-inbox and its Perl dependencies) dominates the very first
+run. The restart scenario uses the default 3600s pull interval on purpose: a
+restart starts a fresh tinySupervisor, whose counters begin at zero, so every
+phase needs exactly one pull -> index -> extindex cycle rather than a short
+interval.
 
 ## CI
 

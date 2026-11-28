@@ -13,7 +13,7 @@ PROXY_COMPOSE = -f proxy.compose.yaml
 .PHONY: lint test helm-lint helm-template spell-check check
 .PHONY: integration-test integration-test-smoke integration-test-baseline \
 	integration-test-incremental integration-test-concurrency \
-	integration-test-clean
+	integration-test-restart integration-test-clean
 
 ##@ Lifecycle
 
@@ -154,10 +154,10 @@ check: lint test helm-lint helm-template ## Fast checks: lint, unit tests, chart
 
 ##@ Integration tests
 
-integration-test: ## Baseline + incremental + concurrency scenarios (docker/podman)
+integration-test: ## Baseline + incremental + concurrency + restart scenarios
 	$(MAKE) -C tests/integration integration-test
 
-integration-test-smoke: ## Same scenarios at a small scale (fast)
+integration-test-smoke: ## Same four scenarios at a small scale (fast)
 	$(MAKE) -C tests/integration integration-test-smoke
 
 integration-test-baseline: ## Mirror + index N generated lists end to end
@@ -168,6 +168,9 @@ integration-test-incremental: ## New lists/messages picked up by a second cycle
 
 integration-test-concurrency: ## grok-pull overlapping an index/extindex run
 	$(MAKE) -C tests/integration integration-test-concurrency
+
+integration-test-restart: ## Restart over a mirrored stack, then add a second upstream
+	$(MAKE) -C tests/integration integration-test-restart
 
 integration-test-clean: ## Remove integration-test containers and state
 	$(MAKE) -C tests/integration integration-test-clean

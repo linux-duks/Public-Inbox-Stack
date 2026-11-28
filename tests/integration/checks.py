@@ -9,17 +9,25 @@ It waits for indexing to settle and then verifies, layer by layer:
 
   1. upstream   the generated upstream serves a manifest for every inbox
   2. supervisor the tinySupervisor DAG ran the pull/index/extindex tasks
-  3. mirror     grok-pull cloned every inbox under /data/mirror/upstream
+  3. mirror     grok-pull cloned every inbox under its source's toplevel
+                (``/data/mirror/<source>``)
   4. index      every inbox was initialized and indexed
   5. config     every inbox is in the rendered public-inbox config
   6. http       every inbox is served by the running lore instance
 
-Optional layers for the incremental and concurrency scenarios:
+Optional layers for the incremental, concurrency and restart scenarios:
 
   --baseline-count/--list-count  only the *new* lists added by mutate.pl
   --new-emails                   new messages in pre-existing lists
   --consistency                  mirror refs still match the upstream
   --overlap-detect               a grok-pull ran while an index was running
+
+Every layer runs once per mirrored *source*: the first upstream
+(``--list-count`` lists from ``--upstream``, cloned to ``--mirror-dir``) and,
+when ``--list2-count`` is non-zero, a second upstream (``--upstream2``, cloned
+to ``--mirror-dir2``). The union of both sources' names is what the config and
+HTTP layers expect, while mirror/index/ref layers are checked per source so a
+failure names the upstream it came from.
 
 Exit code 0 means every layer passed; 1 means at least one layer failed (the
 failure list is printed at the end, and the layers are printed as they fail so
@@ -37,26 +45,19 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 DEFAULT_UPSTREAM = "http://upstream:8080"
 DEFAULT_SUPERVISOR = "http://localhost:8081"
 DEFAULT_SERVED = "http://localhost:8080"
 DEFAULT_MIRROR = "/data/mirror/upstream"
+DEFAULT_UPSTREAM2 = "http://upstream2:8080"
+DEFAULT_MIRROR2 = "/data/mirror/upstream2"
 DEFAULT_PI_CONFIG = "/configs/pi-configs/config"
 
-#: Tasks that must show up in tinySupervisor's /state for this scenario.
-REQUIRED_TASKS = (
-    "init_folders",
-    "grokmirror_upstream",
-    "index_upstream",
-    "grok_extindex",
-    "ensure_inboxes",
-    "public-inbox-netd",
-)
-
-#: Tasks that must have run at least once.
-RUN_AT_LEAST_ONCE = ("grokmirror_upstream", "index_upstream", "grok_extindex")
+#: Tasks that exist no matter how many upstreams are mirrored.
+BASE_TASKS = ("init_folders", "grok_extindex", "ensure_inboxes", "public-inbox-netd")
 
 #: Long-running tasks that must be up.
 RUNNING_TASKS = ("public-inbox-netd",)
@@ -72,6 +73,76 @@ class Failure(Exception):
     """A single assertion failure, with the detail to print."""
 
 
+@dataclass(frozen=True)
+class Source:
+    """One upstream public-inbox the controller mirrors.
+
+    Each source has its own toplevel (``<paths.mirror>/<id>``), its own
+    ``grokmirror_<id>``/``index_<id>`` tasks and its own inbox names.
+    """
+
+    id: str
+    prefix: str
+    count: int
+    mirror_dir: str
+    upstream: str
+
+    @property
+    def names(self) -> set[str]:
+        return {f"{self.prefix}{i}" for i in range(self.count)}
+
+    @property
+    def pull_task(self) -> str:
+        return f"grokmirror_{self.id}"
+
+    @property
+    def index_task(self) -> str:
+        return f"index_{self.id}"
+
+
+def sources(args: argparse.Namespace) -> list[Source]:
+    """The mirrored sources described by the CLI arguments."""
+    specs = [
+        Source("upstream", "list_", args.list_count, args.mirror_dir, args.upstream)
+    ]
+    if args.list2_count > 0:
+        specs.append(
+            Source(
+                "upstream2",
+                args.list2_prefix,
+                args.list2_count,
+                args.mirror_dir2,
+                args.upstream2,
+            )
+        )
+    return specs
+
+
+def describe_sources(args: argparse.Namespace) -> str:
+    return ", ".join(f"{spec.id}={spec.count}" for spec in sources(args))
+
+
+def required_tasks(args: argparse.Namespace) -> list[str]:
+    """Every task tinySupervisor must have registered for these sources."""
+    per_source = [
+        name
+        for spec in sources(args)
+        for name in (spec.pull_task, spec.index_task)
+    ]
+    return ["init_folders", *per_source, "grok_extindex", "ensure_inboxes",
+            "public-inbox-netd"]
+
+
+def run_at_least_once(args: argparse.Namespace) -> list[str]:
+    """Tasks that must have completed at least ``min_cycle`` runs."""
+    per_source = [
+        name
+        for spec in sources(args)
+        for name in (spec.pull_task, spec.index_task)
+    ]
+    return [*per_source, "grok_extindex"]
+
+
 def http_get(url: str, timeout: float = 30.0) -> tuple[int, bytes]:
     """GET ``url`` and return ``(status, body)``; HTTP errors keep the body."""
     if not url.startswith(("http://", "https://")):
@@ -84,6 +155,11 @@ def http_get(url: str, timeout: float = 30.0) -> tuple[int, bytes]:
             return response.status, response.read()
     except urllib.error.HTTPError as exc:  # noqa: PERF203 - one failure mode
         return exc.code, exc.read()
+    except urllib.error.URLError as exc:
+        # Connection refused / DNS failure: report it as a failed assertion
+        # instead of letting a traceback escape (e.g. when the controller is
+        # restarting and nothing is listening yet).
+        raise Failure(f"GET {url} failed: {exc.reason}") from exc
 
 
 def http_json(url: str) -> dict:
@@ -143,8 +219,17 @@ def wait_for_indexing(
     timeout: float,
     poll: float = 5.0,
     min_cycle: int = 1,
+    required: Sequence[str] = BASE_TASKS,
+    run_once: Sequence[str] = ("grok_extindex",),
 ) -> None:
-    """Block until every inbox is in PI_CONFIG and the DAG ran min_cycle times."""
+    """Block until every inbox is in PI_CONFIG and the DAG ran min_cycle times.
+
+    ``required``/``run_once`` come from the mirrored sources, so a scenario with
+    a second upstream also waits for ``grokmirror_upstream2`` and
+    ``index_upstream2``. Because a container restart wipes tinySupervisor's
+    in-memory counters, ``min_cycle=1`` after a restart means "one cycle since
+    the restart".
+    """
     deadline = time.monotonic() + timeout
     started = time.monotonic()
     last_report = 0.0
@@ -152,7 +237,7 @@ def wait_for_indexing(
 
     while True:
         processes = supervisor_state(supervisor_url)
-        missing_tasks = [name for name in REQUIRED_TASKS if name not in processes]
+        missing_tasks = [name for name in required if name not in processes]
         if missing_tasks:
             raise Failure(f"supervisor is missing tasks: {missing_tasks}")
 
@@ -166,9 +251,7 @@ def wait_for_indexing(
             in_config = set()  # config not rendered yet
 
         done = len(in_config & expected)
-        runs = {
-            name: processes[name].get("run_count", 0) for name in RUN_AT_LEAST_ONCE
-        }
+        runs = {name: processes[name].get("run_count", 0) for name in run_once}
         # The extindex runs after the index job *completes*, so its run count is
         # the signal that the whole pipeline settled, not just the config.
         runs_ok = all(count >= min_cycle for count in runs.values())
@@ -199,30 +282,40 @@ def wait_for_indexing(
         time.sleep(poll)
 
 
-def check_upstream(upstream_url: str, expected: set[str]) -> str:
-    status, body = http_get(f"{upstream_url}/manifest.js.gz")
+def check_source_upstream(spec: Source) -> None:
+    status, body = http_get(f"{spec.upstream}/manifest.js.gz")
     if status != 200:
-        raise Failure(f"GET {upstream_url}/manifest.js.gz -> HTTP {status}")
+        raise Failure(f"GET {spec.upstream}/manifest.js.gz -> HTTP {status}")
     try:
         manifest = json.loads(gzip.decompress(body))
     except (OSError, ValueError) as exc:
-        raise Failure(f"upstream manifest is not gzipped JSON: {exc}") from exc
+        raise Failure(
+            f"source '{spec.id}' manifest is not gzipped JSON: {exc}"
+        ) from exc
     paths = set(manifest)
     missing = [
         f"/{name}"
-        for name in sorted(expected)
+        for name in sorted(spec.names)
         if f"/{name}/git/0.git" not in paths
     ]
     if missing:
         raise Failure(
-            f"upstream manifest lists no epoch for {len(missing)} inbox(es), "
-            f"e.g. {missing[:5]}"
+            f"source '{spec.id}': manifest lists no epoch for {len(missing)} "
+            f"inbox(es), e.g. {missing[:5]}"
         )
-    return f"{len(expected)} inboxes advertised in manifest.js.gz"
 
 
-def check_supervisor(processes: dict) -> str:
-    missing = [name for name in REQUIRED_TASKS if name not in processes]
+def check_upstream(args: argparse.Namespace) -> str:
+    for spec in sources(args):
+        check_source_upstream(spec)
+    total = sum(spec.count for spec in sources(args))
+    return f"{total} inboxes advertised in manifest.js.gz ({describe_sources(args)})"
+
+
+def check_supervisor(
+    processes: dict, required: Sequence[str], run_once: Sequence[str]
+) -> str:
+    missing = [name for name in required if name not in processes]
     if missing:
         raise Failure(f"missing tasks: {missing}")
 
@@ -231,7 +324,7 @@ def check_supervisor(processes: dict) -> str:
         raise Failure(f"fatal task(s): {fatals}")
 
     not_run = [
-        name for name in RUN_AT_LEAST_ONCE if processes[name].get("run_count", 0) < 1
+        name for name in run_once if processes[name].get("run_count", 0) < 1
     ]
     if not_run:
         raise Failure(f"task(s) never ran: {not_run}")
@@ -242,20 +335,18 @@ def check_supervisor(processes: dict) -> str:
     if not_running:
         raise Failure(f"service(s) not running: {not_running}")
 
-    runs = ", ".join(
-        f"{name}#{processes[name]['run_count']}" for name in RUN_AT_LEAST_ONCE
-    )
+    runs = ", ".join(f"{name}#{processes[name]['run_count']}" for name in run_once)
     return f"DAG healthy ({runs}, public-inbox-netd running)"
 
 
-def check_mirror(mirror_dir: str, expected: set[str]) -> str:
-    if not os.path.isdir(mirror_dir):
-        raise Failure(f"{mirror_dir} does not exist")
+def check_mirror_names(spec: Source, names: set[str]) -> None:
+    if not os.path.isdir(spec.mirror_dir):
+        raise Failure(f"{spec.mirror_dir} (source '{spec.id}') does not exist")
 
     present: set[str] = set()
     without_epoch: list[str] = []
-    for entry in sorted(os.listdir(mirror_dir)):
-        git_dir = os.path.join(mirror_dir, entry, "git")
+    for entry in sorted(os.listdir(spec.mirror_dir)):
+        git_dir = os.path.join(spec.mirror_dir, entry, "git")
         if not os.path.isdir(git_dir):
             continue
         if any(name.endswith(".git") for name in os.listdir(git_dir)):
@@ -263,21 +354,27 @@ def check_mirror(mirror_dir: str, expected: set[str]) -> str:
         else:
             without_epoch.append(entry)
 
-    missing = sorted(expected - present)
+    missing = sorted(names - present)
     if missing or without_epoch:
         raise Failure(
-            f"{len(missing)} inbox(es) not mirrored "
+            f"source '{spec.id}': {len(missing)} inbox(es) not mirrored "
             f"(e.g. {missing[:5]}), {len(without_epoch)} without an epoch"
         )
-    return f"{len(present)} inboxes cloned with git epochs"
 
 
-def check_index(mirror_dir: str, expected: set[str]) -> str:
+def check_mirror(args: argparse.Namespace) -> str:
+    for spec in sources(args):
+        check_mirror_names(spec, spec.names)
+    total = sum(spec.count for spec in sources(args))
+    return f"{total} inboxes cloned with git epochs ({describe_sources(args)})"
+
+
+def check_index_names(spec: Source, names: set[str]) -> None:
     missing: list[str] = []
     no_msgmap: list[str] = []
     no_xapian: list[str] = []
-    for name in sorted(expected):
-        inbox_dir = os.path.join(mirror_dir, name)
+    for name in sorted(names):
+        inbox_dir = os.path.join(spec.mirror_dir, name)
         if not os.path.isdir(inbox_dir):
             missing.append(name)
             continue
@@ -291,11 +388,17 @@ def check_index(mirror_dir: str, expected: set[str]) -> str:
             no_xapian.append(name)
     if missing or no_msgmap or no_xapian:
         raise Failure(
-            f"{len(missing)} inbox(es) not mirrored (e.g. {missing[:5]}), "
-            f"{len(no_msgmap)} lack msgmap.sqlite3 (e.g. {no_msgmap[:5]}), "
-            f"{len(no_xapian)} lack a xapian index"
+            f"source '{spec.id}': {len(missing)} inbox(es) not mirrored "
+            f"(e.g. {missing[:5]}), {len(no_msgmap)} lack msgmap.sqlite3 "
+            f"(e.g. {no_msgmap[:5]}), {len(no_xapian)} lack a xapian index"
         )
-    return f"{len(expected)} inboxes initialized and indexed"
+
+
+def check_index(args: argparse.Namespace) -> str:
+    for spec in sources(args):
+        check_index_names(spec, spec.names)
+    total = sum(spec.count for spec in sources(args))
+    return f"{total} inboxes initialized and indexed ({describe_sources(args)})"
 
 
 def check_config(config_path: str, expected: set[str]) -> str:
@@ -380,33 +483,41 @@ def check_http(args: argparse.Namespace, names: set[str] | None = None) -> str:
 #: (label, check) pairs run against the settled stack. Every check takes the
 #: parsed argparse namespace and returns a short success description.
 CHECKS = (
-    ("upstream", lambda args: check_upstream(args.upstream, expected_names(args))),
-    ("supervisor", lambda args: check_supervisor(args.processes)),
-    ("mirror", lambda args: check_mirror(args.mirror_dir, expected_names(args))),
-    ("index", lambda args: check_index(args.mirror_dir, expected_names(args))),
+    ("upstream", check_upstream),
+    ("supervisor", lambda args: _supervisor(args)),
+    ("mirror", check_mirror),
+    ("index", check_index),
     ("config", lambda args: check_config(args.pi_config, expected_names(args))),
     ("http", lambda args: check_http(args)),
 )
 
 
+def _supervisor(args: argparse.Namespace) -> str:
+    return check_supervisor(
+        args.processes, required_tasks(args), run_at_least_once(args)
+    )
+
+
 def new_list_names(args: argparse.Namespace) -> set[str]:
     """Lists added by mutate.pl (empty when there was no mutation)."""
+    spec = sources(args)[0]
     baseline = baseline_count(args)
-    return {f"list_{i}" for i in range(baseline, args.list_count)}
+    return {f"{spec.prefix}{i}" for i in range(baseline, spec.count)}
 
 
 def baseline_count(args: argparse.Namespace) -> int:
-    return args.baseline_count or args.list_count
+    return args.baseline_count or sources(args)[0].count
 
 
 def check_new_lists(args: argparse.Namespace) -> str:
     """The lists added after the first indexing must be picked up too."""
+    spec = sources(args)[0]
     names = new_list_names(args)
     if not names:
         raise Failure("no new lists configured (--baseline-count == --list-count)")
     # Each helper raises a Failure naming the offending inboxes.
-    check_mirror(args.mirror_dir, names)
-    check_index(args.mirror_dir, names)
+    check_mirror_names(spec, names)
+    check_index_names(spec, names)
     check_config(args.pi_config, names)
     check_http(args, names)
     return f"{len(names)} new list(s) mirrored, indexed, configured and served"
@@ -416,8 +527,9 @@ def check_new_emails(args: argparse.Namespace) -> str:
     """New messages in pre-existing lists must reach the served index view."""
     if args.new_emails <= 0:
         raise Failure("--new-emails must be positive for this check")
+    spec = sources(args)[0]
     baseline = baseline_count(args)
-    names = [f"list_{i}" for i in range(baseline)]
+    names = [f"{spec.prefix}{i}" for i in range(baseline)]
     failures, recovered = failing_pages(
         args.served,
         names,
@@ -478,17 +590,18 @@ def remote_refs(url: str) -> dict[str, str]:
 
 def ref_mismatches(args: argparse.Namespace) -> list[str]:
     mismatches: list[str] = []
-    for name in sorted(expected_names(args)):
-        repo = os.path.join(args.mirror_dir, name, "git", "0.git")
-        url = f"{args.upstream}/{name}/git/0.git"
-        mine = local_refs(repo)
-        theirs = remote_refs(url)
-        for ref in sorted(set(mine) | set(theirs)):
-            if mine.get(ref) != theirs.get(ref):
-                mismatches.append(
-                    f"{name} {ref}: mirror={mine.get(ref) or '-'} "
-                    f"upstream={theirs.get(ref) or '-'}"
-                )
+    for spec in sources(args):
+        for name in sorted(spec.names):
+            repo = os.path.join(spec.mirror_dir, name, "git", "0.git")
+            url = f"{spec.upstream}/{name}/git/0.git"
+            mine = local_refs(repo)
+            theirs = remote_refs(url)
+            for ref in sorted(set(mine) | set(theirs)):
+                if mine.get(ref) != theirs.get(ref):
+                    mismatches.append(
+                        f"{spec.id}/{name} {ref}: mirror={mine.get(ref) or '-'} "
+                        f"upstream={theirs.get(ref) or '-'}"
+                    )
     return mismatches
 
 
@@ -517,7 +630,12 @@ def check_fetch_consistency(args: argparse.Namespace) -> str:
         time.sleep(2)
 
 
-def wait_for_overlap(supervisor_url: str, timeout: float, poll: float = 0.5) -> str:
+def wait_for_overlap(
+    supervisor_url: str,
+    timeout: float,
+    pull_task: str = "grokmirror_upstream",
+    poll: float = 0.5,
+) -> str:
     """Wait until a grok-pull and an index (or extindex) run concurrently."""
     deadline = time.monotonic() + timeout
     seen: set[str] = set()
@@ -527,7 +645,7 @@ def wait_for_overlap(supervisor_url: str, timeout: float, poll: float = 0.5) -> 
         if fatals:
             raise Failure(f"supervisor has fatal task(s) during overlap: {fatals}")
 
-        pull = processes.get("grokmirror_upstream", {}).get("current")
+        pull = processes.get(pull_task, {}).get("current")
         for name in ("index_upstream", "grok_extindex"):
             state = processes.get(name, {}).get("current")
             seen.add(f"{pull}/{name}={state}")
@@ -542,8 +660,24 @@ def wait_for_overlap(supervisor_url: str, timeout: float, poll: float = 0.5) -> 
     )
 
 
+def overlap_report(args: argparse.Namespace) -> int:
+    """``--overlap-detect``: only wait for a grok-pull/index overlap."""
+    try:
+        detail = wait_for_overlap(
+            args.supervisor, args.overlap_timeout, sources(args)[0].pull_task
+        )
+    except Failure as exc:
+        print(f"[FAIL] overlap: {exc}", file=sys.stderr)
+        return 1
+    print(f"[OK]   overlap: {detail}")
+    return 0
+
+
 def expected_names(args: argparse.Namespace) -> set[str]:
-    return {f"list_{i}" for i in range(args.list_count)}
+    names: set[str] = set()
+    for spec in sources(args):
+        names |= spec.names
+    return names
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -567,6 +701,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--pi-config", default=os.environ.get("PI_CONFIG", DEFAULT_PI_CONFIG)
+    )
+    parser.add_argument(
+        "--list2-count",
+        type=int,
+        default=int(os.environ.get("UP2_LIST_COUNT", "0")),
+        help="inboxes mirrored from a second upstream (0 = single upstream)",
+    )
+    parser.add_argument(
+        "--list2-prefix",
+        default=os.environ.get("UP2_PREFIX", "other_"),
+        help="inbox name prefix of the second upstream's lists",
+    )
+    parser.add_argument(
+        "--upstream2", default=os.environ.get("ITEST_UPSTREAM2", DEFAULT_UPSTREAM2)
+    )
+    parser.add_argument(
+        "--mirror-dir2", default=os.environ.get("ITEST_MIRROR2", DEFAULT_MIRROR2)
     )
     parser.add_argument(
         "--baseline-count",
@@ -628,26 +779,26 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.overlap_detect:
-        try:
-            detail = wait_for_overlap(args.supervisor, args.overlap_timeout)
-        except Failure as exc:
-            print(f"[FAIL] overlap: {exc}", file=sys.stderr)
-            return 1
-        print(f"[OK]   overlap: {detail}")
-        return 0
+        return overlap_report(args)
 
+    specs = sources(args)
     expected = expected_names(args)
-    baseline = baseline_count(args)
-    print(f"==> Checking {len(expected)} inbox(s)" + (
-        f" ({len(expected) - baseline} added after the first cycle)"
-        if baseline < len(expected)
-        else ""
-    ))
+    added = len(new_list_names(args))
+    print(
+        f"==> Checking {len(expected)} inbox(s) from {len(specs)} source(s)"
+        + (f" ({added} added after the first cycle)" if added else "")
+    )
+    for spec in specs:
+        print(
+            f"    source {spec.id}: {spec.count} list(s), "
+            f"mirror {spec.mirror_dir}, upstream {spec.upstream}"
+        )
     if args.new_emails:
-        print(f"    new messages: {args.new_emails} per list, {baseline} list(s)")
-    print(f"    upstream:   {args.upstream}")
+        print(
+            f"    new messages: {args.new_emails} per list, "
+            f"{baseline_count(args)} list(s)"
+        )
     print(f"    supervisor: {args.supervisor}")
-    print(f"    mirror:     {args.mirror_dir}")
     print(f"    config:     {args.pi_config}")
     print(f"    served:     {args.served}")
 
@@ -661,6 +812,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.supervisor,
                 args.timeout,
                 min_cycle=args.min_cycle,
+                required=required_tasks(args),
+                run_once=run_at_least_once(args),
             )
         except Failure as exc:
             print(f"[FAIL] waiting for indexing: {exc}", file=sys.stderr)

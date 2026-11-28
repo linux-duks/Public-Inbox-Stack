@@ -30,20 +30,26 @@ my $ROOT = $ENV{SEED_ROOT} // '/data';
 my $PI_CONFIG = $ENV{PI_CONFIG} // "$ROOT/pi-config";
 my $LIST_COUNT = $ENV{LIST_COUNT} // 360;
 my $PER_LIST = $ENV{MESSAGES_PER_LIST} // 3;
+# Inbox name prefix. A second upstream uses a different prefix so its inboxes
+# cannot collide with the first upstream's sections in the shared
+# public-inbox config of the controller under test.
+my $PREFIX = $ENV{LIST_PREFIX} // 'list_';
 
 die "LIST_COUNT must be a positive integer\n"
 	unless $LIST_COUNT =~ /\A[0-9]+\z/ && $LIST_COUNT > 0;
 die "MESSAGES_PER_LIST must be a positive integer\n"
 	unless $PER_LIST =~ /\A[0-9]+\z/ && $PER_LIST > 0;
+die "LIST_PREFIX must be a non-empty name prefix\n"
+	unless $PREFIX =~ /\A[A-Za-z][A-Za-z0-9_.-]*\z/;
 
 make_path($ROOT) unless -d $ROOT;
 init_git_identity();
 
 my $started = time;
-printf "Generating %d inboxes (%d messages each) under %s\n",
-	$LIST_COUNT, $PER_LIST, $ROOT;
+printf "Generating %d inboxes (%d messages each, prefix '%s') under %s\n",
+	$LIST_COUNT, $PER_LIST, $PREFIX, $ROOT;
 
-my @names = map { "list_$_" } 0 .. $LIST_COUNT - 1;
+my @names = map { "$PREFIX$_" } 0 .. $LIST_COUNT - 1;
 with_scratch($ROOT, sub {
 	for my $i (0 .. $LIST_COUNT - 1) {
 		create_list(

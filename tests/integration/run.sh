@@ -10,6 +10,10 @@
 #   concurrency   a short pull interval makes grok-pull run while an index or
 #                 extindex is still running; the stack must stay healthy and
 #                 converge
+#   restart       restart the controller over an already-mirrored stack, then
+#                 add a second upstream and restart again with the
+#                 two-upstream config; both sources must be served and stay
+#                 consistent
 #
 # Usage:
 #
@@ -17,14 +21,16 @@
 #   ./run.sh baseline             # same
 #   ./run.sh incremental          # incremental scenario
 #   ./run.sh concurrency          # concurrency scenario
-#   ./run.sh full                 # all three (large scale)
-#   ./run.sh smoke                # all three (small scale)
+#   ./run.sh restart              # restart + second upstream scenario
+#   ./run.sh full                 # all four (large scale)
+#   ./run.sh smoke                # all four (small scale)
 #   ./run.sh check                # re-run assertions on a KEEP=1 stack
 #   ./run.sh clean                # remove containers and state
 #
 #   LIST_COUNT=20 ./run.sh        # smaller baseline
 #   INC_LIST_COUNT=20 ADD_LIST_COUNT=5 NEW_EMAILS_PER_LIST=2 ./run.sh incremental
 #   CONC_LIST_COUNT=30 CONC_INTERVAL=3 ./run.sh concurrency
+#   RESTART_LIST_COUNT=12 UP2_LIST_COUNT=6 ./run.sh restart
 #   KEEP=1 ./run.sh               # leave the last stack up
 #   SKIP_BUILD=1 ./run.sh         # reuse an existing image
 #   COMPOSE="podman-compose" ./run.sh   # force a specific compose command
@@ -78,6 +84,24 @@ scenario_scale() { # scenario_scale <scenario>; sets SCALE_LISTS/_ADD/_NEW/_INTE
 			SCALE_INTERVAL=${CONC_INTERVAL:-$SCALE_INTERVAL}
 			;;
 	esac
+}
+
+# The restart scenario has its own shape: one source at first, then a second
+# one. Both feed the same controller, so the second upstream's inboxes use a
+# different name prefix (the public-inbox config is shared by every source).
+restart_scale() { # restart_scale; sets RESTART_LISTS/_UP2/_INTERVAL/_PREFIX
+	local default_up2
+	case "$PROFILE" in
+		full) RESTART_LISTS=40 default_up2=20 ;;
+		smoke) RESTART_LISTS=12 default_up2=6 ;;
+		*) die "unknown profile '$PROFILE' (expected full or smoke)" ;;
+	esac
+	RESTART_LISTS=${RESTART_LIST_COUNT:-$RESTART_LISTS}
+	RESTART_UP2=${UP2_LIST_COUNT:-$default_up2}
+	RESTART_INTERVAL=${RESTART_INTERVAL:-3600}
+	UP2_PREFIX=${UP2_PREFIX:-other_}
+	# SCALE_LISTS drives the seeding progress line of the first upstream.
+	SCALE_LISTS=$RESTART_LISTS
 }
 
 INDEX_LEVEL=${INDEX_LEVEL:-basic}
@@ -182,9 +206,14 @@ prepare_state() { # prepare_state <pull-interval-seconds>
 }
 
 # One line per container of the service, e.g. "pistack-integration_upstream_1 Up 3 seconds".
+#
+# The match is anchored on the service-name separators ("-" for docker
+# compose, "_" for podman-compose) plus the replica number, because a plain
+# substring match would also return the `upstream2` container when asked about
+# `upstream`, and vice versa.
 service_status() { # service_status <service>
 	compose ps "${PS_FLAGS[@]}" --format '{{.Names}} {{.Status}}' 2>/dev/null |
-		grep -F -- "$1" || true
+		grep -E "[_-]${1}[_-][0-9]+ " || true
 }
 
 # True when the service's container is no longer running (exited/dead/missing).
@@ -198,10 +227,22 @@ service_dead() { # service_dead <service>
 # Seeding takes a while (a few hundred inboxes are created on disk), and its
 # progress only shows up in the container logs. The inboxes live in a named
 # volume, so count them through the container to keep the wait informative.
-seed_progress() {
-	local total=${SCALE_LISTS:-0} done_count
-	done_count=$(compose exec -T upstream sh -c \
-		'ls -d /data/list_* 2>/dev/null | wc -l' 2>/dev/null | tr -d ' \r') || true
+seed_progress() { # seed_progress <service>
+	local total prefix=list_ done_count
+	case "$1" in
+		upstream)
+			total=${SCALE_LISTS:-0}
+			;;
+		upstream2)
+			total=${RESTART_UP2:-0}
+			prefix=${UP2_PREFIX:-other_}
+			;;
+		*)
+			return 0
+			;;
+	esac
+	done_count=$(compose exec -T "$1" sh -c \
+		"ls -d /data/${prefix}* 2>/dev/null | wc -l" 2>/dev/null | tr -d ' \r') || true
 	printf ' · %s/%s lists generated' "${done_count:-0}" "$total"
 }
 
@@ -230,10 +271,7 @@ wait_for() { # wait_for <label> <timeout-seconds> <service> <command...>
 		fi
 		if ((now - last >= STATUS_INTERVAL)); then
 			status=$(service_status "$service")
-			progress=""
-			if [[ $service == upstream ]]; then
-				progress=$(seed_progress)
-			fi
+			progress=$(seed_progress "$service")
 			log "still waiting for $label ($((deadline - now))s left) [${status:-container missing}${progress}]"
 			last=$now
 		fi
@@ -246,8 +284,25 @@ upstream_ready() {
 	compose exec -T upstream curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz
 }
 
+upstream2_ready() {
+	compose exec -T upstream2 curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz
+}
+
 supervisor_ready() {
 	compose exec -T public-inbox-stack curl -fsS -o /dev/null http://localhost:8081/state
+}
+
+# Restart the controller in place (same volumes, fresh process).
+#
+# `compose restart` re-runs the container command, so the controller re-renders
+# its configs and starts a new tinySupervisor with in-memory counters at zero:
+# the assertions that follow wait for one full pull -> index -> extindex cycle
+# *after* the restart. It does not re-evaluate depends_on, so the second
+# upstream is not started by a restart (the scenario starts it explicitly).
+restart_controller() {
+	log "Restarting the controller"
+	compose restart public-inbox-stack >/dev/null
+	wait_for "controller /state" "$CONTROLLER_TIMEOUT" public-inbox-stack supervisor_ready
 }
 
 # -- stack lifecycle -------------------------------------------------------
@@ -361,6 +416,46 @@ scenario_concurrency() {
 		--timeout "$ITEST_TIMEOUT"
 }
 
+scenario_restart() {
+	restart_scale
+	log "Scenario 'restart': $RESTART_LISTS lists, one controller restart, then"
+	log "  +$RESTART_UP2 lists from a second upstream (prefix '${UP2_PREFIX}')"
+	log "  and a restart with the two-upstream config"
+	ensure_image
+	stack_up "$RESTART_LISTS" "$RESTART_INTERVAL"
+
+	log "Phase 1: the first upstream must be mirrored, indexed and served"
+	checks --list-count "$RESTART_LISTS" \
+		--consistency \
+		--timeout "$ITEST_TIMEOUT"
+
+	# Restarting must be a no-op for the data: nothing re-clones, nothing is
+	# lost, and the fresh process pulls/indexes the same refs again.
+	log "Phase 2: restarting with an unchanged upstream and config"
+	restart_controller
+	checks --list-count "$RESTART_LISTS" \
+		--consistency \
+		--timeout "$ITEST_TIMEOUT"
+
+	log "Phase 3: starting a second upstream with $RESTART_UP2 lists"
+	# The scale is passed to this one compose call instead of being exported:
+	# exporting it would make the value look like a user override to
+	# restart_scale() if another scenario ran in the same process.
+	UP2_LIST_COUNT="$RESTART_UP2" UP2_PREFIX="$UP2_PREFIX" compose up -d upstream2
+	wait_for "upstream2 manifest" "$UPSTREAM_TIMEOUT" upstream2 upstream2_ready
+
+	log "Phase 3: installing the two-upstream config (configs-two.yaml)"
+	compose exec -T public-inbox-stack cp /configs-two.yaml /configs/configs.yaml
+
+	log "Phase 4: restarting with both upstreams configured"
+	restart_controller
+	log "Phase 4: both sources must be mirrored, indexed and served"
+	checks --list-count "$RESTART_LISTS" \
+		--list2-count "$RESTART_UP2" \
+		--consistency \
+		--timeout "$ITEST_TIMEOUT"
+}
+
 run_scenarios() { # run_scenarios <profile> <scenario...>
 	PROFILE=$1
 	shift
@@ -436,12 +531,14 @@ cleanup() {
 
 # Re-run the assertions against a stack left up by `KEEP=1 run`.
 #
-# CHECK_* mirror the scenario knobs so a kept incremental/concurrency stack can
-# be re-checked without restarting it:
-#   CHECK_LIST_COUNT, CHECK_BASELINE_COUNT, CHECK_NEW_EMAILS, CHECK_CONSISTENCY
+# CHECK_* mirror the scenario knobs so a kept incremental/concurrency/restart
+# stack can be re-checked without restarting it:
+#   CHECK_LIST_COUNT, CHECK_LIST2_COUNT, CHECK_BASELINE_COUNT,
+#   CHECK_NEW_EMAILS, CHECK_CONSISTENCY
 check_only() {
 	local lists=${CHECK_LIST_COUNT:-${LIST_COUNT:-360}}
 	local args=(--list-count "$lists" --no-wait)
+	[[ -n ${CHECK_LIST2_COUNT:-} ]] && args+=(--list2-count "$CHECK_LIST2_COUNT")
 	[[ -n ${CHECK_BASELINE_COUNT:-} ]] && args+=(--baseline-count "$CHECK_BASELINE_COUNT")
 	[[ -n ${CHECK_NEW_EMAILS:-} ]] && args+=(--new-emails "$CHECK_NEW_EMAILS")
 	[[ ${CHECK_CONSISTENCY:-0} == 1 ]] && args+=(--consistency)
@@ -463,10 +560,11 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 		run | baseline) run_scenarios full baseline ;;
 		incremental) run_scenarios full incremental ;;
 		concurrency) run_scenarios full concurrency ;;
-		full) run_scenarios full baseline incremental concurrency ;;
-		smoke) run_scenarios smoke baseline incremental concurrency ;;
+		restart) run_scenarios full restart ;;
+		full) run_scenarios full baseline incremental concurrency restart ;;
+		smoke) run_scenarios smoke baseline incremental concurrency restart ;;
 		check) check_only ;;
 		clean) clean_all ;;
-		*) die "unknown mode '${1}' (expected: run, baseline, incremental, concurrency, full, smoke, check or clean)" ;;
+		*) die "unknown mode '${1}' (expected: run, baseline, incremental, concurrency, restart, full, smoke, check or clean)" ;;
 	esac
 fi

@@ -19,8 +19,9 @@ jobs:
   integration-test:
     runs-on: ubuntu-latest
     # The first run builds the controller image (public-inbox is compiled from
-    # source), then runs the baseline, incremental and concurrency scenarios.
-    timeout-minutes: 90
+    # source), then runs the baseline, incremental, concurrency and restart
+    # scenarios.
+    timeout-minutes: 120
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v4
@@ -33,7 +34,7 @@ jobs:
         run: docker compose version
 
       # Pull requests run the fast smoke scale; main and manual runs use the
-      # full scale (400+ lists across the three scenarios).
+      # full scale (500+ lists across the four scenarios).
       - name: Run integration tests
         env:
           SCENARIO: ${{ github.event_name == 'pull_request' && 'smoke' || inputs.scenario || '' }}

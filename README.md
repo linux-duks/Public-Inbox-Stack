@@ -456,20 +456,22 @@ make spell-check  # typos-cli, config in _typos.toml
 
 End-to-end integration tests for mirroring + indexing: they generate a fake
 upstream with public-inbox lists, mirror it with the real container image and
-assert the result is indexed and served. Three scenarios cover the pipeline:
+assert the result is indexed and served. Four scenarios cover the pipeline:
 
 | Scenario | What it checks |
 | --- | --- |
 | `baseline` | every list is mirrored, indexed, configured and served |
 | `incremental` | new lists **and** new messages in existing lists are picked up by a second pull/index cycle, and the mirror stays ref-consistent |
 | `concurrency` | a grok-pull running while an index/extindex pass runs does not corrupt the mirror or the served instance |
+| `restart` | restarting the controller over an existing mirror keeps everything served and ref-consistent, and adding a **second upstream** then restarting with a two-source config pulls, indexes and serves both |
 
 ```bash
-make integration-test-smoke        # all three scenarios, small scale (fast)
-make integration-test              # all three scenarios, large scale
+make integration-test-smoke        # all four scenarios, small scale (fast)
+make integration-test              # all four scenarios, large scale
 make integration-test-baseline     # one scenario at a time
 make integration-test-incremental
 make integration-test-concurrency
+make integration-test-restart
 make integration-test-clean        # remove containers and test state
 ```
 

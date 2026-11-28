@@ -21,6 +21,7 @@ ARG GROUP_ID=1000
 
 COPY tests/integration/seed/ /seed/
 COPY tests/integration/configs.yaml /configs.yaml
+COPY tests/integration/configs-two.yaml /configs-two.yaml
 COPY tests/integration/checks.py /checks/checks.py
 COPY public-inbox/contrib/css/ /static/css/
 

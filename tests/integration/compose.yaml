@@ -40,6 +40,7 @@ services:
       SEED_ROOT: /data
       PI_CONFIG: /data/pi-config
       LIST_COUNT: "${LIST_COUNT:-360}"
+      LIST_PREFIX: "list_"
       MESSAGES_PER_LIST: "${MESSAGES_PER_LIST:-3}"
       LISTEN_PORT: "8080"
     volumes:
@@ -47,6 +48,32 @@ services:
     command: ["bash", "/seed/entrypoint.sh"]
     healthcheck:
       # The manifest only answers once netd is up (seeding happens before).
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz"]
+      interval: 10s
+      timeout: 10s
+      retries: 180
+      start_period: 10s
+
+  # Second upstream, started by the `restart` scenario only. It lives in its
+  # own volume so the first upstream is never touched by it, and it is NOT a
+  # dependency of the controller (the controller reaches it over the network
+  # once the two-upstream configs-two.yaml is installed).
+  upstream2:
+    image: ${ITEST_IMAGE:-pistack-integration:local}
+    build: *build
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      HOME: /tmp
+      SEED_ROOT: /data
+      PI_CONFIG: /data/pi-config
+      LIST_COUNT: "${UP2_LIST_COUNT:-6}"
+      LIST_PREFIX: "${UP2_PREFIX:-other_}"
+      MESSAGES_PER_LIST: "${MESSAGES_PER_LIST:-3}"
+      LISTEN_PORT: "8080"
+    volumes:
+      - upstream2-data:/data
+    command: ["bash", "/seed/entrypoint.sh"]
+    healthcheck:
       test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz"]
       interval: 10s
       timeout: 10s
@@ -66,7 +93,12 @@ services:
       XDG_CONFIG_HOME: /data/state
       PI_CONFIG: /configs/pi-configs/config
       GROKMIRROR_CONF_DIR: /configs/grokmirror
-      CONFIG_PATH: /configs.yaml
+      # configs.yaml lives in the stack-configs volume instead of being read
+      # from the image, so a scenario can replace it (the `restart` scenario
+      # installs configs-two.yaml) and restart the controller, exactly like
+      # editing the host's configs.yaml and restarting the stack. The command
+      # below seeds it from the baked-in copy on the first start only.
+      CONFIG_PATH: /configs/configs.yaml
       # Leaf overrides for configs.yaml (INDEXING_LEVEL, MIRRORING_0_INTERVAL)
       # are written here by the command below, from the two values run.sh sets
       # per scenario. A dotenv file is used because that is what the controller
@@ -85,11 +117,13 @@ services:
       - -c
       - |
         set -e
+        [ -f "$$CONFIG_PATH" ] || cp /configs.yaml "$$CONFIG_PATH"
         printf 'INDEXING_LEVEL=%s\nMIRRORING_0_INTERVAL=%s\n' \
           "$$INDEX_LEVEL" "$$MIRRORING_0_INTERVAL" >"$$ENV_PATH"
         exec /pistack-controller/.venv/bin/pistack-controller serve
 
 volumes:
   upstream-data:
+  upstream2-data:
   stack-data:
   stack-configs:

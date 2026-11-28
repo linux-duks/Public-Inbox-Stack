@@ -15,5 +15,7 @@
 services:
   upstream:
     userns_mode: keep-id
+  upstream2:
+    userns_mode: keep-id
   public-inbox-stack:
     userns_mode: keep-id
