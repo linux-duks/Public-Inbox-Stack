@@ -280,6 +280,19 @@ wait_for() { # wait_for <label> <timeout-seconds> <service> <command...>
 	log "$label ready after $(( $(date +%s) - started ))s"
 }
 
+# Verify the upstream manifest lists every expected inbox, failing fast instead
+# of letting grok-pull mirror a partial manifest and the suite time out 40
+# minutes later.  Runs checks.py *inside the upstream container* (which has the
+# same image), because the controller container is not started yet.  The first
+# source's inbox prefix is always `list_` (checks.py hardcodes it).
+upstream_manifest_check() { # upstream_manifest_check <service> <count>
+	local service=$1 count=$2
+	compose exec -T "$service" python3 /checks/checks.py \
+		--upstream-only \
+		--list-count "$count" \
+		--upstream http://localhost:8080
+}
+
 upstream_ready() {
 	compose exec -T upstream curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz
 }
@@ -341,6 +354,8 @@ stack_up() { # stack_up <lists> <interval>
 	log "follow its progress with: $COMPOSE ${COMPOSE_FILES[*]} logs -f upstream"
 	compose up -d --remove-orphans upstream
 	wait_for "upstream manifest" "$UPSTREAM_TIMEOUT" upstream upstream_ready
+	log "Verifying the upstream advertises all $lists inboxes"
+	upstream_manifest_check upstream "$lists"
 
 	log "Starting the controller (mirror + index $lists lists, pull every ${interval}s)"
 	compose up -d --remove-orphans public-inbox-stack

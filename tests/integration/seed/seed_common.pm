@@ -157,7 +157,41 @@ sub create_list {
 	for my $f (qw(creat.lock creat.stamp msgmap.sqlite3-journal)) {
 		unlink File::Spec->catfile($dir, $f);
 	}
+
+	verify_list($dir, $name);
 	return $dir;
+}
+
+#: Fail loudly if the v2 layout of an inbox is not what netd and the mirror
+#: expect.  The upstream must serve /manifest.js.gz from these directories, and
+#: public-inbox decides v1-vs-v2 purely from the presence of inbox.lock, so a
+#: half-written inbox here shows up much later as a mysterious partial
+#: manifest ("not a git repository: <inboxdir>").  Checking it here turns that
+#: into an immediate, named failure.
+sub verify_list {
+	my ($dir, $name) = @_;
+	my $epoch = File::Spec->catdir($dir, 'git', '0.git');
+	for my $want (
+		[ 'inbox.lock',      File::Spec->catfile($dir, 'inbox.lock'), 'f' ],
+		[ 'all.git',         File::Spec->catdir($dir, 'all.git'),      'd' ],
+		[ 'msgmap.sqlite3',  File::Spec->catfile($dir, 'msgmap.sqlite3'), 'f' ],
+		[ 'epoch git/0.git', $epoch,                                    'd' ],
+	) {
+		my ($label, $path, $type) = @$want;
+		my $ok = $type eq 'f' ? -f $path : -d $path;
+		die "inbox '$name' is missing $label at $path\n" unless $ok;
+	}
+	# The epoch must also be a *valid* git repo with a resolvable HEAD, not
+	# just an empty directory left behind by an interrupted clone/copy.
+	my ($rdr, $wtr);
+	my $pid = open2($rdr, $wtr, 'git', "--git-dir=$epoch",
+		qw(rev-parse --verify HEAD));
+	close $wtr;
+	local $/;
+	my $out = <$rdr> // '';
+	close $rdr;
+	waitpid($pid, 0);
+	die "inbox '$name' has an invalid epoch repo at $epoch\n" if $? != 0;
 }
 
 sub inbox_section {

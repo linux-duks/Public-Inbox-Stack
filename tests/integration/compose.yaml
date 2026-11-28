@@ -47,8 +47,13 @@ services:
       - upstream-data:/data
     command: ["bash", "/seed/entrypoint.sh"]
     healthcheck:
-      # The manifest only answers once netd is up (seeding happens before).
-      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz"]
+      # Cheap liveness probe: netd is up as soon as it answers ANY request.
+      # Hitting /manifest.js.gz here would trigger a full on-demand manifest
+      # generation (expensive with hundreds of inboxes) every 10s for the
+      # whole run, contending with grok-pull's own fetch of the same
+      # endpoint. /healthz is an unknown path that 404s without iterating
+      # inboxes; `curl` (without -f) exits 0 on any HTTP response.
+      test: ["CMD-SHELL", "curl -sS -o /dev/null http://localhost:8080/healthz"]
       interval: 10s
       timeout: 10s
       retries: 180
@@ -74,7 +79,7 @@ services:
       - upstream2-data:/data
     command: ["bash", "/seed/entrypoint.sh"]
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8080/manifest.js.gz"]
+      test: ["CMD-SHELL", "curl -sS -o /dev/null http://localhost:8080/healthz"]
       interval: 10s
       timeout: 10s
       retries: 180

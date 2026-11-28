@@ -24,6 +24,18 @@ pipeline with the real controller image, in four scenarios.
    `public-inbox-netd` — so `grok-pull` mirrors it exactly like
    `lore.kernel.org`, through `/manifest.js.gz` and
    `/<inbox>/git/<epoch>.git`.
+
+   After creating each inbox the seed **verifies its v2 layout** (`inbox.lock`,
+   `all.git`, `msgmap.sqlite3` and a valid `git/0.git` HEAD). public-inbox
+   decides v1-vs-v2 purely from `inbox.lock`, so a half-written inbox would
+   otherwise surface much later as a mysteriously short `/manifest.js.gz` and
+   `fatal: not a git repository: <inboxdir>` in the upstream logs — the check
+   turns that into an immediate, named seed failure.
+
+   The upstream **healthcheck probes a cheap 404 path** (`/healthz`) instead of
+   `/manifest.js.gz`. Generating the manifest for hundreds of inboxes is
+   expensive and runs on *every* healthcheck (forever), contending with
+   grok-pull's own fetch of the same endpoint.
 3. **Controller** (`compose.yaml`) runs the repository's real image with
    `mirroring: [{id: upstream, indexing: true, extindex: true}]`, so it pulls
    every inbox, initializes/indexes it, refreshes the extindex and serves the
@@ -167,6 +179,19 @@ count and per-task supervisor logs) to `.state/failure.log`. Common causes:
   applied: run `./run.sh` (or `make integration-test`) rather than
   `podman-compose up` directly, since run.sh adds `compose.podman.yaml`
   (`userns_mode: keep-id`, skipped automatically for rootful podman).
+- `inbox 'list_N' is missing …` in the upstream log means the seed produced a
+  half-written inbox (the layout is checked right after each inbox is created).
+  This is the test failing *fast* on purpose: the same state would otherwise
+  show up minutes later as a short `/manifest.js.gz`, a mirror missing lists,
+  and `fatal: not a git repository: /data/list_N` in the upstream log.
+
+**`Verifying the upstream advertises all N inboxes` fails.** `run.sh` fetches
+`/manifest.js.gz` from the upstream *before* starting the controller and checks
+it lists every inbox, so a partial manifest stops the run immediately instead
+of timing out after the index never settles. A partial manifest here usually
+means the upstream seed left broken inboxes (see above) or the on-demand
+manifest generation is being interrupted; re-run and check `.state/failure.log`
+for the upstream's own `fatal:`/`E:` lines.
 
 **`unrecognized arguments: -a`** comes from an old `podman-compose` when `ps`
 is called with `-a`. `run.sh` handles this (podman-compose always lists exited

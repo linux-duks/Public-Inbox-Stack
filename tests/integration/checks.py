@@ -760,6 +760,11 @@ def main(argv: list[str] | None = None) -> int:
         help="only wait for a grok-pull/index overlap and report it",
     )
     parser.add_argument(
+        "--upstream-only",
+        action="store_true",
+        help="only verify the upstream manifest lists every inbox, then exit",
+    )
+    parser.add_argument(
         "--overlap-timeout",
         type=float,
         default=float(os.environ.get("ITEST_OVERLAP_TIMEOUT", "180")),
@@ -777,6 +782,15 @@ def main(argv: list[str] | None = None) -> int:
         help="skip waiting (assert the current state instead)",
     )
     args = parser.parse_args(argv)
+
+    if args.upstream_only:
+        try:
+            detail = check_upstream(args)
+        except Failure as exc:
+            print(f"[FAIL] upstream: {exc}", file=sys.stderr)
+            return 1
+        print(f"[OK]   upstream: {detail}")
+        return 0
 
     if args.overlap_detect:
         return overlap_report(args)
